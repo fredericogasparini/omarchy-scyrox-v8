@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Scyrox V8 over hidraw. Protocol: github.com/azais-corentin/scyrox docs/protocol.md"""
+import fcntl, glob, json, os, select, sys, time
+
+IDS = ("0000F5F6", "0000F5F7", "0000F5F4")  # wired first
+RATES = {125: 8, 250: 4, 500: 2, 1000: 1, 2000: 16, 4000: 32, 8000: 64}
+LODS = {"0.7": 3, "1": 1, "2": 2}
+# name: (flash address, max value)
+SLEEPS = (1, 3, 6, 30, 60, 180)  # units of 10 s
+BYTES = {"debounce": (0xA9, 30), "motion-sync": (0xAB, 1),
+         "angle-snap": (0xAF, 1), "ripple": (0xB1, 1),
+         "20k": (0x08, 1), "performance": (0xB5, 1)}
+
+def packet(cmd, addr=0, data=b"", length=None):
+    p = bytearray(16)
+    p[0], p[2], p[3] = cmd, addr >> 8, addr & 0xFF
+    p[4] = len(data) if length is None else length
+    p[5:5 + len(data)] = data
+    p[15] = (0x55 - sum(p[:15]) - 8) & 0xFF
+    return b"\x08" + bytes(p)
+
+def pair(v):
+    return bytes([v, (0x55 - v) & 0xFF])
+
+def encode_dpi(dpi):
+    n = dpi // 50 - 1
+    high = n >> 8 & 3
+    b = [n & 0xFF, n & 0xFF, high << 2 | high << 6]
+    return bytes(b + [(0x55 - sum(b)) & 0xFF])
+
+def decode_dpi(b):
+    return ((b[0] | (b[2] & 0x0C) << 6) + 1) * 50
+
+def nodes():
+    found = []
+    for path in glob.glob("/sys/class/hidraw/hidraw*"):
+        uevent = open(path + "/device/uevent").read()
+        desc = open(path + "/device/report_descriptor", "rb").read()
+        for rank, pid in enumerate(IDS):
+            # 85 08 = report ID 8, the vendor control collection
+            if f"00003554:{pid}" in uevent and b"\x85\x08" in desc:
+                found.append((rank, "/dev/" + os.path.basename(path), rank == 0))
+    return sorted(found)
+
+class Mouse:
+    def __init__(self, path, wired):
+        self.wired = wired
+        self.fd = os.open(path, os.O_RDWR)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def ask(self, req):
+        match = 6 if req[1] == 8 else 4  # reads echo the length too
+        for _ in range(3):
+            os.write(self.fd, req)
+            end = time.monotonic() + 0.3
+            while select.select([self.fd], [], [], max(0, end - time.monotonic()))[0]:
+                r = os.read(self.fd, 64)
+                if r[:2] == req[:2] and r[3:match] == req[3:match]:
+                    if r[2]:
+                        break
+                    return r[1:]
+        raise OSError("no answer from mouse")
+
+    def read(self, addr, n):
+        out = b""
+        while len(out) < n:
+            size = min(10, n - len(out))
+            out += self.ask(packet(8, addr + len(out), length=size))[5:5 + size]
+        return out
+
+    def write(self, addr, data):
+        self.ask(packet(7, addr, data))
+        if self.read(addr, len(data)) != data:
+            raise OSError("mouse did not keep the value")
+
+    def status(self):
+        battery = self.ask(packet(4))
+        f = self.read(0, 0xBE)
+        rate = next((hz for hz, v in RATES.items() if v == f[0]), None)
+        return {
+            "connected": True, "wired": self.wired,
+            "battery": battery[5], "charging": battery[6] == 1,
+            "volts": (battery[7] << 8 | battery[8]) / 1000,
+            "rate": rate, "stages": f[2], "stage": f[4] + 1,
+            "dpi": [decode_dpi(f[12 + 4 * i:16 + 4 * i]) for i in range(min(f[2], 5))],
+            "lod": next((k for k, v in LODS.items() if v == f[10]), None),
+            "sleep": f[0xAD],
+            "profile": self.ask(packet(14))[5] + 1,
+            "angle": f[0xBD] - 256 if f[0xBD] > 127 else f[0xBD],
+            **{k: f[a] for k, (a, _) in BYTES.items()},
+        }
+
+def number(text, lo, hi):
+    v = int(text)
+    if not lo <= v <= hi:
+        raise ValueError(f"{v} outside {lo}..{hi}")
+    return v
+
+def apply(m, args):
+    name, *rest = args
+    if name == "stage":
+        m.write(4, pair(number(rest[0], 1, m.read(2, 1)[0]) - 1))
+    elif name == "stages":
+        n = number(rest[0], 1, 5)
+        if m.read(4, 1)[0] >= n:  # never leave the active stage out of range
+            m.write(4, pair(n - 1))
+        m.write(2, pair(n))
+    elif name == "sleep":
+        v = int(rest[0])
+        if v not in SLEEPS:
+            raise ValueError(f"sleep must be one of {SLEEPS}")
+        m.write(0xB7, pair(v))  # the web driver writes both
+        m.write(0xAD, pair(v))
+    elif name == "profile":
+        m.ask(packet(15, data=bytes([number(rest[0], 1, 4) - 1])))
+        time.sleep(0.3)  # the mouse loads the other profile
+    elif name == "angle":
+        v = number(rest[0], -30, 30)
+        if m.read(0xBF, 1)[0] != 1:  # the web driver enables tuning first
+            m.write(0xBF, pair(1))
+        m.write(0xBD, pair(v & 0xFF))
+    elif name == "dpi":
+        i = number(rest[0], 1, 5) - 1
+        dpi = number(rest[1], 50, 26000)
+        if dpi % 50:
+            raise ValueError("DPI must be a multiple of 50")
+        m.write(12 + 4 * i, encode_dpi(dpi))
+    elif name == "rate":
+        m.write(0, pair(RATES[int(rest[0])]))
+    elif name == "lod":
+        m.write(10, pair(LODS[rest[0]]))
+    else:
+        addr, hi = BYTES[name]
+        m.write(addr, pair(number(rest[0], 0, hi)))
+
+def selftest():
+    for dpi in (50, 400, 1600, 12800, 26000):
+        assert decode_dpi(encode_dpi(dpi)) == dpi
+    p = packet(4)
+    assert len(p) == 17 and (8 + sum(p[1:])) & 0xFF == 0x55
+    assert pair(1) == b"\x01\x54"
+    print("ok")
+
+def main(args):
+    if args == ["selftest"]:
+        return selftest()
+    error = "Scyrox not found"
+    for _, path, wired in nodes():
+        try:
+            m = Mouse(path, wired)
+            if args and args != ["status"]:
+                apply(m, args)
+            return print(json.dumps(m.status()))
+        except OSError as e:
+            error = str(e)
+    print(json.dumps({"connected": False, "error": error}))
+    sys.exit(1)
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

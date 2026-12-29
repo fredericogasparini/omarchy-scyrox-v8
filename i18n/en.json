@@ -1,0 +1,21 @@
+{
+  "offline": "Mouse not responding — move it and reopen",
+  "battery": "Battery %1%",
+  "charging": "Charging %1%",
+  "stage": "DPI stage",
+  "dpi": "DPI: %1",
+  "rate": "Polling rate (Hz)",
+  "lod": "Lift-off distance (mm)",
+  "debounce": "Debounce (ms)",
+  "motion-sync": "Motion Sync",
+  "angle-snap": "Angle snap",
+  "ripple": "Ripple",
+  "wired": "Wired",
+  "wireless": "2.4G wireless",
+  "sleep": "Sleep after",
+  "performance": "Highest performance",
+  "20k": "20K sensor",
+  "profile": "Profile",
+  "angle": "Mouse angle: %1°",
+  "more": "More settings"
+}

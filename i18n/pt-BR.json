@@ -1,0 +1,21 @@
+{
+  "offline": "Mouse sem resposta — mexa nele e reabra",
+  "battery": "Bateria %1%",
+  "charging": "Carregando %1%",
+  "stage": "Nível de DPI",
+  "dpi": "DPI: %1",
+  "rate": "Taxa de atualização (Hz)",
+  "lod": "Distância de lift-off (mm)",
+  "debounce": "Debounce (ms)",
+  "motion-sync": "Motion Sync",
+  "angle-snap": "Angle snap",
+  "ripple": "Ripple",
+  "wired": "Cabo",
+  "wireless": "2.4G sem fio",
+  "sleep": "Suspender após",
+  "performance": "Desempenho máximo",
+  "20k": "Sensor 20K",
+  "profile": "Perfil",
+  "angle": "Ângulo do mouse: %1°",
+  "more": "Mais configurações"
+}
